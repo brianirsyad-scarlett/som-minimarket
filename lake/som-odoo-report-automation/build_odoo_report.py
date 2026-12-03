@@ -25,6 +25,7 @@ import shutil
 import sys
 from datetime import datetime
 
+import openpyxl
 import pandas as pd
 
 from xlsx_table_writer import write_as_table
@@ -64,34 +65,168 @@ def excel_clean_trim_upper(*parts):
     return re.sub(r"\s+", " ", text).strip()
 
 
+QTY_TOLERANCE = 1e-6
+
+
+def _to_number(value):
+    number = pd.to_numeric(value, errors="coerce")
+    return 0.0 if pd.isna(number) else float(number)
+
+
+def _read_pivot_grid(path):
+    """First sheet as a list of rows, with merged header cells filled in.
+
+    pandas only keeps a merged range's value in its top-left cell, which makes
+    it impossible to tell which column block a column belongs to.
+    """
+    wb = openpyxl.load_workbook(path, data_only=True)
+    ws = wb.worksheets[0]
+    grid = [list(r) for r in ws.iter_rows(values_only=True)]
+    for rng in ws.merged_cells.ranges:
+        value = ws.cell(rng.min_row, rng.min_col).value
+        for r in range(rng.min_row - 1, min(rng.max_row, len(grid))):
+            for c in range(rng.min_col - 1, min(rng.max_col, len(grid[r]))):
+                grid[r][c] = value
+    return grid
+
+
+def _metric_columns(grid):
+    """Locate the measure-name header row and the columns to sum per metric.
+
+    Odoo repeats the five quantity columns once per column group (e.g. "Sales"
+    and "None"). Every block counts, except a trailing "Total" block, which
+    would double count the others.
+    Returns (measure_row_index, {metric: [col, ...]}, [block label, ...]).
+    """
+    for r, row in enumerate(grid[:10]):
+        cols = [c for c in range(1, len(row)) if row[c] in METRIC_COLS]
+        if cols:
+            break
+    else:
+        sys.exit("Sales Analysis export: no 'Qty Ordered'-style header row found in the first 10 rows.")
+
+    paths = {c: tuple(str(grid[h][c]).strip() for h in range(r) if grid[h][c] not in (None, "")) for c in cols}
+    # Header levels shared by every column (e.g. the top "Total" span) say nothing about blocks.
+    depth = max((len(p) for p in paths.values()), default=0)
+    varying = [i for i in range(depth) if len({p[i] if i < len(p) else None for p in paths.values()}) > 1]
+    blocks = {c: tuple(paths[c][i] for i in varying if i < len(paths[c])) for c in cols}
+
+    kept = [c for c in cols if "Total" not in blocks[c]] or cols
+    by_metric = {m: [c for c in kept if row[c] == m] for m in METRIC_COLS}
+    labels = list(dict.fromkeys(" / ".join(blocks[c]) or "(single)" for c in kept))
+    return r, by_metric, labels
+
+
+class _PivotNode:
+    """One printed row of the pivot. A group row's values are the total of the rows under it."""
+
+    __slots__ = ("level", "label", "values", "children", "parent")
+
+    def __init__(self, level, label, values, parent=None):
+        self.level = level
+        self.label = label
+        self.values = values
+        self.children = []
+        self.parent = parent
+
+    def shortfall(self):
+        """Printed total minus the sum of the children: >0 short, <0 over, 0 adds up."""
+        summed = [sum(ch.values[i] for ch in self.children) for i in range(len(self.values))]
+        return [v - s for v, s in zip(self.values, summed)]
+
+
+def _is_zero(vec):
+    return all(abs(v) <= QTY_TOLERANCE for v in vec)
+
+
+def _same(a, b):
+    return all(abs(x - y) <= QTY_TOLERANCE for x, y in zip(a, b))
+
+
+def _reattach_misplaced(groups):
+    """Move rows Odoo printed under the wrong parent back where they belong.
+
+    A misplaced order shows up as one group whose children add up to more than
+    its printed total, and another group at the same level that is short by
+    exactly that order's values. Only unambiguous single-row moves are made.
+    Returns a list of "child: 'from' -> 'to'" descriptions.
+    """
+    moves = []
+    changed = True
+    while changed:
+        changed = False
+        for over in groups:
+            if not over.children:
+                continue
+            excess = [-v for v in over.shortfall()]
+            if _is_zero(excess):
+                continue
+            candidates = [ch for ch in over.children if _same(ch.values, excess)]
+            short = [g for g in groups if g is not over and g.level == over.level and _same(g.shortfall(), excess)]
+            if len(candidates) != 1 or len(short) != 1:
+                continue
+            child, target = candidates[0], short[0]
+            over.children.remove(child)
+            target.children.append(child)
+            child.parent = target
+            moves.append(f"{child.label}: '{over.label}' -> '{target.label}'")
+            changed = True
+    return moves
+
+
 def unnest_sales_analysis(path):
     """Flatten the indented Sales Analysis pivot export into leaf (product) rows."""
-    df_raw = pd.read_excel(path, header=None)
-    current = {col: None for col in LEVEL_COLS}
-    rows = []
+    grid = _read_pivot_grid(path)
+    header_row, metric_cols, block_labels = _metric_columns(grid)
+    print(f"  Sales Analysis column blocks summed: {', '.join(block_labels)}")
 
-    for _, row in df_raw.iloc[3:].iterrows():
-        label = row.iloc[0]
-        if pd.isna(label) or str(label).strip() in ("", "Total"):
+    # Rebuild the pivot as a tree from the indentation, keeping every row's values.
+    root = _PivotNode(-1, "Total", [0.0] * len(METRIC_COLS))
+    stack = [root]
+    groups = []
+    for row in grid[header_row + 1:]:
+        label = row[0] if row else None
+        if label is None or str(label).strip() in ("", "Total"):
             continue
 
         text = str(label)
         spaces = len(text) - len(text.lstrip(" "))
         level_idx = (spaces // 5) - 1
-        clean_val = text.strip()
+        if not 0 <= level_idx < len(LEVEL_COLS):
+            continue
 
-        if 0 <= level_idx < len(LEVEL_COLS):
-            current[LEVEL_COLS[level_idx]] = clean_val
-            for k in range(level_idx + 1, len(LEVEL_COLS)):
-                current[LEVEL_COLS[k]] = None
+        values = [sum(_to_number(row[c]) for c in metric_cols[m] if c < len(row)) for m in METRIC_COLS]
+        while stack[-1].level >= level_idx:
+            stack.pop()
+        node = _PivotNode(level_idx, text.strip(), values, parent=stack[-1])
+        stack[-1].children.append(node)
+        stack.append(node)
+        if level_idx < len(LEVEL_COLS) - 1:
+            groups.append(node)
 
+    moves = _reattach_misplaced(groups)
+    if moves:
+        print(f"  Re-parented misplaced pivot rows: {'; '.join(moves)}")
+    broken = [g for g in groups if not _is_zero(g.shortfall())]
+    if broken:
+        sample = ", ".join(f"{LEVEL_COLS[g.level]} '{g.label}'" for g in broken[:5])
+        more = f", +{len(broken) - 5} more" if len(broken) > 5 else ""
+        print(f"  WARNING: {len(broken)} Sales Analysis group(s) still do not add up ({sample}{more})")
+
+    rows = []
+
+    def walk(node, current):
+        for child in node.children:
+            ctx = dict(current)
+            ctx[LEVEL_COLS[child.level]] = child.label
             # Only leaf (product) rows carry a "[<barcode>" style item code.
-            if level_idx == len(LEVEL_COLS) - 1 and "[8" in clean_val:
-                record = current.copy()
-                for i, metric in enumerate(METRIC_COLS, start=1):
-                    value = row.iloc[i] if i < len(row) else 0
-                    record[metric] = pd.to_numeric(value, errors="coerce") or 0
-                rows.append(record)
+            if child.level == len(LEVEL_COLS) - 1:
+                if "[8" in child.label:
+                    rows.append({**ctx, **dict(zip(METRIC_COLS, child.values))})
+            else:
+                walk(child, ctx)
+
+    walk(root, {col: None for col in LEVEL_COLS})
 
     # An empty quarter (just started, no orders yet) still needs the full column set.
     result = pd.DataFrame(rows, columns=LEVEL_COLS + METRIC_COLS)

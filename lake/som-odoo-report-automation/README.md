@@ -68,6 +68,22 @@ automatically - nothing in this repo needs editing.
 3. Outputs land in GCS as described above. They're also attached as a
    workflow artifact as a backup/manual-download option (30-day retention).
 
+## Sales Analysis pivot quirks (handled since 2026-12-03)
+
+`build_odoo_report.py` reads the indented Sales Analysis pivot as a tree, where
+each group row is the total of the rows under it.
+
+- Odoo can repeat the five quantity columns in several column blocks (seen:
+  "Sales" and "None"). Each quantity is the sum of every block; a trailing
+  "Total" block is skipped so nothing is counted twice.
+- Odoo sometimes prints an order under the wrong parent (seen: SO/56187 at the
+  end of the sheet, under CV. Sutanto Group Makmur). When one group adds up to
+  more than its total and another at the same level is short by exactly that
+  order, the order is moved back. The run log shows each move:
+  `Re-parented misplaced pivot rows: SO/56187: 'ADMIN SALES SURABAYA' -> 'HANA APRILIA'`
+- `WARNING: N Sales Analysis group(s) still do not add up (...)` in the log
+  means a new kind of layout problem that needs a look.
+
 ## Notes
 
 - Requires Odoo to be reachable over the public internet from GitHub-hosted
